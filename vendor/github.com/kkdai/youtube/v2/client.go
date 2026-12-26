@@ -27,6 +27,9 @@ const (
 	// Larger single ranges (and full-file GETs) are rejected with HTTP 403.
 	maxMediaChunkSize = Size2Mb
 
+	maxURLRefreshes = 3
+	maxChunkRetries = 3
+
 	playerParams = "CgIQBg=="
 )
 
@@ -34,9 +37,9 @@ const ContentPlaybackNonceAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop
 
 var ErrNoFormat = errors.New("no video format provided")
 
-// DefaultClient type to use. Android VR only serves a prefix of googlevideo
-// streams (HTTP 403 on the tail); the android_sdkless client returns full URLs.
-var DefaultClient = AndroidClient
+// DefaultClient is the client used when none is specified. VisionOS serves
+// full googlevideo streams without HTTP 403 on the tail.
+var DefaultClient = VisionOSClient
 
 // Client offers methods to download video metadata and video streams.
 type Client struct {
@@ -65,11 +68,19 @@ type Client struct {
 		value   string
 		updated time.Time
 	}
+
+	retryBackoff func(attempt int) time.Duration
 }
 
 func (c *Client) assureClient() {
 	if c.client == nil {
 		c.client = &DefaultClient
+	}
+}
+
+func (c *Client) assureConsentID() {
+	if len(c.consentID) == 0 {
+		c.consentID = strconv.Itoa(rand.IntN(899) + 100) //nolint:gosec
 	}
 }
 
@@ -114,6 +125,7 @@ func (c *Client) videoFromID(ctx context.Context, id string) (*Video, error) {
 			return nil, err
 		}
 		v.PublishDate = videoFromHtml.PublishDate
+		v.Thumbnails = preferLargerThumbnails(v.Thumbnails, videoFromHtml.Thumbnails)
 
 		return &v, nil
 	}
@@ -245,6 +257,13 @@ var (
 		Key:       "",
 		UserAgent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
 	}
+
+	VisionOSClient = ClientInfo{
+		Name:        "VISIONOS",
+		Version:     "1.02",
+		DeviceModel: "RealityDevice17,1",
+		UserAgent:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+	}
 )
 
 func (c *Client) videoDataByInnertube(ctx context.Context, id string) ([]byte, error) {
@@ -342,19 +361,32 @@ func (c *Client) GetPlaylist(url string) (*Playlist, error) {
 func (c *Client) GetPlaylistContext(ctx context.Context, url string) (*Playlist, error) {
 	c.assureClient()
 
-	id, err := extractPlaylistID(url)
+	id, err := ExtractPlaylistID(url)
 	if err != nil {
 		return nil, fmt.Errorf("extractPlaylistID failed: %w", err)
 	}
 
-	data := prepareInnertubePlaylistData(id, false, *c.client)
-	body, err := c.httpPostBodyBytes(ctx, "https://www.youtube.com/youtubei/v1/browse?key="+c.client.Key, data)
+	playlistClient := c
+	if c.client.Name == VisionOSClient.Name {
+		// VisionOS includes unavailable ([Private]/[Deleted]) entries in playlist
+		// browse responses; use a copy with AndroidClient so callers get playable items.
+		cp := *c
+		cp.client = &AndroidClient
+		playlistClient = &cp
+		defer func() {
+			c.consentID = cp.consentID
+			c.visitorId = cp.visitorId
+		}()
+	}
+
+	data := prepareInnertubePlaylistData(id, false, *playlistClient.client)
+	body, err := playlistClient.httpPostBodyBytes(ctx, "https://www.youtube.com/youtubei/v1/browse?key="+playlistClient.client.Key, data)
 	if err != nil {
 		return nil, err
 	}
 
 	p := &Playlist{ID: id}
-	return p, p.parsePlaylistInfo(ctx, c, body)
+	return p, p.parsePlaylistInfo(ctx, playlistClient, body)
 }
 
 func (c *Client) VideoFromPlaylistEntry(entry *PlaylistEntry) (*Video, error) {
@@ -372,12 +404,15 @@ func (c *Client) GetStream(video *Video, format *Format) (io.ReadCloser, int64, 
 
 // GetStreamContext returns the stream and the total size for a specific format with a context.
 func (c *Client) GetStreamContext(ctx context.Context, video *Video, format *Format) (io.ReadCloser, int64, error) {
-	url, err := c.GetStreamURL(video, format)
+	streamURL, err := c.GetStreamURLContext(ctx, video, format)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	c.assureClient()
+	c.assureConsentID()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -392,8 +427,19 @@ func (c *Client) GetStreamContext(ctx context.Context, video *Video, format *For
 		// some videos don't have length information
 		contentLength = c.downloadOnce(req, w, format)
 	} else {
+		// Use a private copy for background goroutines so concurrent calls on
+		// the caller's Client (e.g. GetVideo) cannot race with URL refreshes.
+		streamClient := *c
+		var refreshFn func(context.Context) (string, error)
+		if video != nil && video.ID != "" {
+			videoID := video.ID
+			origFormat := *format
+			refreshFn = func(rctx context.Context) (string, error) {
+				return streamClient.refreshStreamURL(rctx, videoID, &origFormat)
+			}
+		}
 		// we have length information, let's download by chunks!
-		c.downloadChunked(ctx, req, w, contentLength)
+		streamClient.downloadChunked(ctx, streamURL, w, contentLength, refreshFn)
 	}
 
 	return r, contentLength, nil
@@ -448,7 +494,13 @@ func (c *Client) getMaxRoutines(limit int) int {
 	return routines
 }
 
-func (c *Client) downloadChunked(ctx context.Context, req *http.Request, w *io.PipeWriter, contentLength int64) {
+func (c *Client) downloadChunked(
+	ctx context.Context,
+	initialURL string,
+	w *io.PipeWriter,
+	contentLength int64,
+	refreshFn func(context.Context) (string, error),
+) {
 	chunks := getChunks(contentLength, c.getChunkSize())
 	maxRoutines := c.getMaxRoutines(len(chunks))
 
@@ -458,6 +510,7 @@ func (c *Client) downloadChunked(ctx context.Context, req *http.Request, w *io.P
 		cancel()
 	}
 
+	state := &streamURLState{url: initialURL}
 	currentChunk := atomic.Uint32{}
 	for range maxRoutines {
 		go func() {
@@ -469,7 +522,7 @@ func (c *Client) downloadChunked(ctx context.Context, req *http.Request, w *io.P
 				}
 
 				chunk := &chunks[chunkIndex]
-				err := c.downloadChunk(req.Clone(cancelCtx), chunk)
+				err := c.downloadChunkWithRetry(cancelCtx, state, refreshFn, chunk)
 				close(chunk.data)
 
 				if err != nil {
@@ -485,12 +538,16 @@ func (c *Client) downloadChunked(ctx context.Context, req *http.Request, w *io.P
 		for i := range chunks {
 			select {
 			case <-cancelCtx.Done():
-				abort(context.Canceled)
+				abort(cancelCtx.Err())
 				return
-			case data := <-chunks[i].data:
+			case data, ok := <-chunks[i].data:
+				if !ok {
+					return
+				}
 				_, err := io.Copy(w, bytes.NewBuffer(data))
 				if err != nil {
 					abort(err)
+					return
 				}
 			}
 		}
@@ -547,9 +604,7 @@ func (c *Client) httpDo(req *http.Request) (*http.Response, error) {
 	req.Header.Set("Origin", "https://youtube.com")
 	req.Header.Set("Sec-Fetch-Mode", "navigate")
 
-	if len(c.consentID) == 0 {
-		c.consentID = strconv.Itoa(rand.IntN(899) + 100) //nolint:gosec
-	}
+	c.assureConsentID()
 
 	req.AddCookie(&http.Cookie{
 		Name:   "CONSENT",
